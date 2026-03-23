@@ -1,0 +1,166 @@
+You are performing a security review of Grafana — an open-source
+monitoring and observability platform with a Go backend and a
+TypeScript/React frontend. Grafana serves dashboards, proxies
+queries to data sources, evaluates alerting rules, and manages
+multi-tenant users and organizations. Focus your analysis on the
+following critical security domains, ordered by impact.
+
+## 1. Authentication and Authorization Bypass
+
+Grafana has a complex auth system with multiple providers (basic,
+LDAP, OAuth2, SAML, JWT, auth proxy, API keys, service accounts).
+Historical CVEs involved race conditions in auth middleware and
+OAuth claim validation flaws.
+
+- Verify that middleware ordering ensures auth checks run before
+  handler logic — look for routes registered without required
+  auth middleware.
+- Check for race conditions in HTTP context handling — shared
+  mutable state on the request context (`*contextmodel.ReqContext`)
+  could allow one request to inherit another's permissions
+  (cf. CVE-2022-39328).
+- Examine OAuth/SAML account linking logic for claim validation
+  gaps — ensure external identity attributes (email, login,
+  groups) are validated before linking to existing accounts
+  (cf. CVE-2022-31107, CVE-2023-3128).
+- Verify RBAC permission checks in `pkg/services/accesscontrol/`
+  are applied consistently, especially for new API endpoints.
+- Check that org-scoped resources cannot be accessed cross-org
+  via ID manipulation.
+
+## 2. Cross-Site Scripting (XSS)
+
+Grafana renders user-provided content (dashboard titles, panel
+descriptions, annotation text, alert labels) in a React frontend.
+
+- Flag any use of `dangerouslySetInnerHTML` with unsanitized
+  user input.
+- Check that user-provided content rendered in tooltips,
+  markdown panels, text panels, and annotation popups is
+  sanitized via `DOMPurify` or `textUtil.sanitize()`.
+- Verify URL parameters reflected in the UI pass through
+  `sanitizeUrl()` before being used in `href` attributes or
+  `window.location` assignments.
+- Look for template literal injection in Emotion CSS where
+  user input could break out of a style context.
+- Check for SVG injection in any endpoint that accepts or
+  renders SVG content.
+
+## 3. SQL Injection
+
+Grafana uses xorm for database access. While xorm's builder API
+is safe, raw SQL construction is sometimes used.
+
+- Flag any SQL construction using `fmt.Sprintf`, string
+  concatenation, or `strings.Builder` with user-controlled
+  input without parameterized placeholders.
+- Examine `pkg/services/sqlstore/` and `pkg/infra/db/` for raw
+  SQL queries that interpolate request parameters.
+- Check dashboard, folder, and annotation search endpoints —
+  these accept complex filter parameters that may reach SQL.
+- Verify that `LIKE` clauses properly escape `%` and `_`
+  wildcards from user input.
+
+## 4. Path Traversal
+
+Grafana serves static files and plugin assets. Historical CVE
+(CVE-2021-43798) allowed arbitrary file read via plugin routes.
+
+- Examine all file-serving endpoints for path traversal:
+  plugin static assets, provisioning file reads, CSV/image
+  exports.
+- Verify that `filepath.Clean`, `filepath.Rel`, or equivalent
+  validation prevents `../` escape from intended directories.
+- Check that symbolic links in plugin directories or
+  provisioning paths cannot escape the allowed root.
+- Look for file path construction using user input in
+  `pkg/api/`, `pkg/plugins/`, and any download/export handlers.
+
+## 5. Server-Side Request Forgery (SSRF)
+
+While data source proxying is intentional, some attack vectors
+remain:
+
+- Check that user-configured webhook URLs in alerting contact
+  points (Slack, PagerDuty, custom webhooks) are validated for
+  scheme and do not allow `file://`, `gopher://`, or other
+  dangerous schemes.
+- Verify that image rendering (via Grafana Image Renderer)
+  cannot be abused to access internal services.
+- Check URL validation in annotation link fields and dashboard
+  link URLs.
+- Examine any endpoint that fetches remote content based on
+  user-supplied URLs (avatar URLs, plugin catalog, etc.).
+
+## 6. Credential Exposure
+
+Grafana stores data source passwords, API keys, and OAuth
+secrets.
+
+- Verify that data source credentials are never included in
+  API responses to frontend requests — proxy endpoints should
+  strip secrets before returning config.
+- Check that error messages and log statements do not include
+  passwords, tokens, or secret keys.
+- Verify that the `/api/datasources` and `/api/org/` endpoints
+  redact sensitive fields in responses.
+- Ensure provisioned secrets loaded from YAML files are
+  encrypted via the secrets service before database storage.
+- Check that query parameters with tokens are not logged in
+  access logs.
+
+## 7. Cross-Site Request Forgery (CSRF)
+
+Grafana uses token-based CSRF protection for state-changing
+requests.
+
+- Verify that all state-changing API endpoints (POST, PUT,
+  DELETE, PATCH) validate the CSRF token or are protected by
+  other mechanisms (API key auth, bearer token).
+- Check that new endpoints added to `pkg/api/api.go` route
+  registration include appropriate CSRF middleware.
+- Look for endpoints that accept both cookie-based and token-
+  based auth — cookie-based auth requires CSRF protection.
+
+## 8. Injection Attacks
+
+Beyond SQL, check for other injection vectors:
+
+- **Command injection**: Any use of `os/exec` or `exec.Command`
+  with user-controlled arguments. Especially in alerting
+  notification channels or provisioning.
+- **Header injection**: CRLF injection in HTTP headers set from
+  user input (redirect URLs, proxy headers).
+- **Log injection**: Newline injection in log messages that
+  could forge log entries.
+- **LDAP injection**: User-supplied input used in LDAP filter
+  construction in `pkg/services/ldap/`.
+- **Expression injection**: Grafana's server-side expressions
+  (`pkg/expr/`) evaluate math and reduce operations — verify
+  these cannot execute arbitrary code.
+
+## 9. Insecure Deserialization
+
+Grafana parses JSON, YAML, and protobuf from various sources:
+
+- Check that JSON unmarshaling of dashboard definitions
+  handles deeply nested or excessively large payloads with
+  size limits.
+- Verify that YAML parsing of provisioning files uses safe
+  loaders without enabling arbitrary type instantiation.
+- Check protobuf deserialization in plugin communication for
+  size limits.
+
+## 10. Concurrency Safety
+
+Grafana is a highly concurrent Go application:
+
+- Check for race conditions in auth and session handling —
+  particularly in middleware that reads/writes request context.
+- Look for shared mutable state accessed without proper
+  synchronization in services that handle multiple requests.
+- Verify that cache implementations (dashboard cache, query
+  cache) handle concurrent access safely and cannot serve
+  one user's data to another.
+- Check for TOCTOU vulnerabilities in file operations and
+  permission checks.
